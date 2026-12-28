@@ -289,4 +289,21 @@ precondition(manager.fileExists(atPath: sampleDirectory.path))
 precondition((response["operation"] as? String) == "batch")
 precondition((response["results"] as? [[String: Any]])?.count == 2)
 
+let restoreRequest: [String: Any] = [
+  "version": 1,
+  "operation": "restore",
+  "name": "Test Library",
+  "regKey": "TestLibrary",
+  "records": ["installedProducts": Data("{}".utf8).base64EncodedString()],
+]
+let restoreData = try JSONSerialization.data(withJSONObject: restoreRequest)
+_ = try MutationTransaction.execute(requestData: restoreData, locations: locations)
+let restoredJSON = locations.installedProducts.appendingPathComponent("Test Library.json")
+let restoredData = try Data(contentsOf: restoredJSON)
+precondition(restoredData == Data("{}".utf8))
+// An existing record must never be overwritten.
+precondition(
+  (try? MutationTransaction.execute(requestData: restoreData, locations: locations)) == nil
+)
+
 print("Native helper preservation and batch removal smoke tests passed.")

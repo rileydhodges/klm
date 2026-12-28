@@ -117,10 +117,85 @@ enum MutationTransaction {
         FileMutation(url: plistURL, data: nil),
         FileMutation(url: jsonURL, data: nil),
       ]
+    case "restore":
+      mutations = try restorationMutations(
+        object,
+        serviceURL: serviceURL,
+        plistURL: plistURL,
+        jsonURL: jsonURL
+      )
     default:
       throw MutationError.invalidRequest("unknown operation")
     }
     return MutationPlan(operation: operation, name: name, mutations: mutations)
+  }
+
+  /// Puts back records saved before a removal. Only missing files are written;
+  /// a record that exists again is never overwritten.
+  private static func restorationMutations(
+    _ object: [String: Any],
+    serviceURL: URL,
+    plistURL: URL,
+    jsonURL: URL
+  ) throws -> [FileMutation] {
+    guard let records = object["records"] as? [String: String],
+          !records.isEmpty
+    else {
+      throw MutationError.invalidRequest("no records to restore")
+    }
+    return try records.map { kind, encoded in
+      guard let data = Data(base64Encoded: encoded),
+            data.count <= 2_000_000,
+            isRestorableRecord(data, kind: kind)
+      else {
+        throw MutationError.invalidRequest("invalid saved record")
+      }
+      let url: URL
+      switch kind {
+      case "serviceCenter": url = serviceURL
+      case "preferences": url = plistURL
+      default: url = jsonURL
+      }
+      guard !FileManager.default.fileExists(atPath: url.path) else {
+        throw MutationError.invalidRequest("\(url.lastPathComponent) already exists")
+      }
+      return FileMutation(url: url, data: data)
+    }
+  }
+
+  /// Also checked before a removal, so nothing is deleted that `restore` would
+  /// refuse to put back.
+  static func isRestorableRecord(_ data: Data, kind: String) -> Bool {
+    guard data.count <= 2_000_000 else { return false }
+    switch kind {
+    case "serviceCenter":
+      return data.range(of: Data("<ProductHints".utf8)) != nil
+    case "preferences":
+      let value = try? PropertyListSerialization.propertyList(from: data, format: nil)
+      return value is [String: Any]
+    case "installedProducts":
+      return (try? JSONSerialization.jsonObject(with: data)) is [String: Any]
+    default:
+      return false
+    }
+  }
+
+  /// The files that `remove` deletes, keyed as `restore` expects them.
+  static func recordURLs(
+    name: String,
+    regKey: String,
+    locations: MutationLocations
+  ) throws -> [String: URL] {
+    guard let name = safeComponent(name), let regKey = safeComponent(regKey) else {
+      throw MutationError.invalidRequest("unsafe library name")
+    }
+    return [
+      "serviceCenter": locations.serviceCenter.appendingPathComponent("\(name).xml"),
+      "preferences": locations.preferences.appendingPathComponent(
+        "com.native-instruments.\(regKey).plist"
+      ),
+      "installedProducts": locations.installedProducts.appendingPathComponent("\(name).json"),
+    ]
   }
 
   private static func upsertMutations(
