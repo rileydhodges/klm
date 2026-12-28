@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kontakt_library_manager/core/models/kontakt_library.dart';
 import 'package:kontakt_library_manager/core/models/kontakt_mutation.dart';
+import 'package:kontakt_library_manager/platform/macos/macos_inventory_reader.dart';
 import 'package:kontakt_library_manager/platform/macos/macos_kontakt_platform.dart';
 
 void main() {
@@ -460,6 +461,36 @@ void main() {
       expect(snapshot.libraries.single.hasNativeAccessCatalog, isFalse);
     },
   );
+
+  test('finds external drives recorded without the Volumes folder', () async {
+    if (!Platform.isMacOS) return;
+    final root = await Directory.systemTemp.createTemp('klm-volumes-test-');
+    addTearDown(() => root.delete(recursive: true));
+    final installed = await Directory('${root.path}/installed').create();
+    final content = await Directory(
+      '${root.path}/volumes/KLM Test Drive/Sirens',
+    ).create(recursive: true);
+    for (final name in ['Sirens', 'Gone']) {
+      await File('${installed.path}/$name.json').writeAsString(
+        '{"RegKey":"$name","SNPID":"$name",'
+        '"ContentDir":"/KLM Test Drive/$name"}',
+      );
+    }
+
+    final inventory = await MacOSInventoryReader(
+      serviceCenterPath: '${root.path}/none',
+      preferencesPath: '${root.path}/none',
+      userPreferencesPath: '${root.path}/none',
+      installedProductsPath: installed.path,
+      volumesPath: '${root.path}/volumes',
+    ).scanLibraries();
+
+    final paths = {
+      for (final library in inventory.libraries)
+        library.name: library.contentPath,
+    };
+    expect(paths, {'Sirens': content.path, 'Gone': '/KLM Test Drive/Gone'});
+  });
 
   test('writes the classic Kontakt order with one-based indexes', () async {
     const channel = MethodChannel('com.juanayala.kontaktLibraryManager/system');

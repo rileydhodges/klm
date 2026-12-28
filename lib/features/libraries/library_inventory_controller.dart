@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart';
 import 'package:kontakt_library_manager/core/models/kontakt_library.dart';
+import 'package:kontakt_library_manager/core/validation/classic_order.dart';
 import 'package:kontakt_library_manager/core/models/kontakt_mutation.dart';
 import 'package:kontakt_library_manager/platform/kontakt_platform.dart';
 
@@ -316,7 +317,7 @@ class LibraryInventoryController extends ChangeNotifier {
     if (!_customOrderInitialized) {
       _customLibraryIds
         ..clear()
-        ..addAll(_defaultCustomOrder(libraries).map((library) => library.id));
+        ..addAll(classicOrder(libraries).map((library) => library.id));
       _savedCustomLibraryIds = List<String>.unmodifiable(_customLibraryIds);
       _customOrderInitialized = true;
       return;
@@ -325,7 +326,7 @@ class LibraryInventoryController extends ChangeNotifier {
     final hadPendingChanges = hasUnsavedCustomOrder;
     final availableIds = libraries.map((library) => library.id).toSet();
     _customLibraryIds.removeWhere((id) => !availableIds.contains(id));
-    final defaultOrder = _defaultCustomOrder(libraries);
+    final defaultOrder = classicOrder(libraries);
     final defaultPositions = <String, int>{
       for (var index = 0; index < defaultOrder.length; index++)
         defaultOrder[index].id: index,
@@ -351,24 +352,6 @@ class LibraryInventoryController extends ChangeNotifier {
     } else {
       _savedCustomLibraryIds = List<String>.unmodifiable(_customLibraryIds);
     }
-  }
-
-  List<KontaktLibrary> _defaultCustomOrder(List<KontaktLibrary> libraries) {
-    final ordered = List<KontaktLibrary>.of(libraries);
-    ordered.sort((left, right) {
-      final leftIndex = left.userListIndex;
-      final rightIndex = right.userListIndex;
-      if (leftIndex != null && rightIndex != null) {
-        final comparison = leftIndex.compareTo(rightIndex);
-        if (comparison != 0) return comparison;
-      } else if (leftIndex != null) {
-        return -1;
-      } else if (rightIndex != null) {
-        return 1;
-      }
-      return left.name.toLowerCase().compareTo(right.name.toLowerCase());
-    });
-    return ordered;
   }
 
   Future<void> reveal(KontaktLibrary library) async {

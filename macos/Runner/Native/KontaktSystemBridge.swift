@@ -1,5 +1,4 @@
 import Cocoa
-import CryptoKit
 import FlutterMacOS
 
 final class KontaktSystemBridge {
@@ -68,139 +67,19 @@ final class KontaktSystemBridge {
     arguments: Any?,
     result: @escaping FlutterResult
   ) {
-    let kontaktIsRunning = NSWorkspace.shared.runningApplications.contains {
-      guard $0.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
-        return false
-      }
-      let name = $0.localizedName?.lowercased() ?? ""
-      let identifier = $0.bundleIdentifier?.lowercased() ?? ""
-      let versionSuffix = name.hasPrefix("kontakt ")
-        ? name.dropFirst("kontakt ".count)
-        : Substring()
-      let isVersionedKontakt = !versionSuffix.isEmpty &&
-        versionSuffix.allSatisfy { $0.isNumber || $0 == "." }
-      return name == "kontakt" || isVersionedKontakt ||
-        identifier.contains("native-instruments.kontakt")
-    }
-    guard !kontaktIsRunning else {
+    do {
+      try ClassicOrderStore.requireKontaktClosed()
+      try ClassicOrderStore().save(ClassicOrderStore.parseEntries(arguments))
+      result(nil)
+    } catch {
       result(
         FlutterError(
-          code: "kontakt_running",
-          message: "Close Kontakt and any DAW using Kontakt before saving the classic library order.",
+          code: (error as? ClassicOrderStoreError)?.code ?? "classic_order_write_failed",
+          message: error.localizedDescription,
           details: nil
         )
       )
-      return
     }
-
-    guard let values = arguments as? [String: Any],
-          let rawEntries = values["entries"] as? [[String: Any]],
-          rawEntries.count <= 10_000
-    else {
-      result(
-        FlutterError(
-          code: "invalid_classic_order",
-          message: "The classic library order is invalid.",
-          details: nil
-        )
-      )
-      return
-    }
-
-    var entries = [(regKey: String, name: String, snpid: String?, index: Int)]()
-    var regKeys = Set<String>()
-    var indexes = Set<Int>()
-    for rawEntry in rawEntries {
-      guard let regKey = safePreferenceComponent(rawEntry["regKey"] as? String),
-            let name = safePreferenceComponent(rawEntry["name"] as? String),
-            let index = rawEntry["userListIndex"] as? Int,
-            index >= 1,
-            index <= rawEntries.count,
-            regKeys.insert(regKey.lowercased()).inserted,
-            indexes.insert(index).inserted
-      else {
-        result(
-          FlutterError(
-            code: "invalid_classic_order",
-            message: "The classic library order contains unsafe or duplicate values.",
-            details: nil
-          )
-        )
-        return
-      }
-      let snpid = safePreferenceComponent(rawEntry["snpid"] as? String)
-      entries.append((regKey, name, snpid, index))
-    }
-
-    for entry in entries {
-      let domain = "com.native-instruments.\(entry.regKey)"
-      guard let preferences = UserDefaults(suiteName: domain) else {
-        result(
-          FlutterError(
-            code: "classic_order_write_failed",
-            message: "The preferences for \(entry.name) could not be opened.",
-            details: nil
-          )
-        )
-        return
-      }
-      preferences.set(entry.index, forKey: "UserListIndex")
-      preferences.set(entry.name, forKey: "Name")
-      preferences.set(entry.regKey, forKey: "RegKey")
-      if let snpid = entry.snpid {
-        preferences.set(snpid, forKey: "SNPID")
-      }
-      guard preferences.synchronize() else {
-        result(
-          FlutterError(
-            code: "classic_order_write_failed",
-            message: "The order for \(entry.name) could not be saved.",
-            details: nil
-          )
-        )
-        return
-      }
-      guard preferences.integer(forKey: "UserListIndex") == entry.index else {
-        result(
-          FlutterError(
-            code: "classic_order_write_failed",
-            message: "The saved order for \(entry.name) could not be verified.",
-            details: nil
-          )
-        )
-        return
-      }
-    }
-
-    // The classic A-Z switch overrides UserListIndex. Disable it for all
-    // supported Kontakt generations so the saved custom order is visible.
-    for domain in [
-      "com.native-instruments.Kontakt",
-      "com.native-instruments.Kontakt 7",
-      "com.native-instruments.Kontakt 8",
-    ] {
-      let preferences = UserDefaults(suiteName: domain)
-      preferences?.set(false, forKey: "browserLibsAZSort")
-      preferences?.synchronize()
-    }
-    result(nil)
-  }
-
-  private static func safePreferenceComponent(_ value: String?) -> String? {
-    guard let value,
-          !value.isEmpty,
-          value.utf8.count <= 255,
-          value != ".",
-          value != "..",
-          !value.contains("/"),
-          !value.contains("\\"),
-          !value.contains("\n"),
-          !value.contains("\r"),
-          !value.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains)
-    else {
-      return nil
-    }
-    return value
   }
 
   private static func executeMutation(
@@ -266,136 +145,23 @@ final class KontaktSystemBridge {
     result: @escaping FlutterResult
   ) {
     DispatchQueue.global(qos: .userInitiated).async {
-      let fileManager = FileManager.default
-      // The elevated process must be able to traverse the request directory.
-      // FileManager.temporaryDirectory points into the user's protected
-      // /var/folders tree, which can be denied after the authorization context
-      // changes. A random 0700 directory in the system temporary root remains
-      // private while being reachable by the one-shot root process.
-      let temporaryDirectory = URL(
-        fileURLWithPath: "/private/tmp",
-        isDirectory: true
-      ).appendingPathComponent(
-        "kontakt-library-manager-\(UUID().uuidString)",
-        isDirectory: true
-      )
-      let requestURL = temporaryDirectory.appendingPathComponent("request.json")
-
       do {
-        try fileManager.createDirectory(
-          at: temporaryDirectory,
-          withIntermediateDirectories: false,
-          attributes: [.posixPermissions: 0o700]
+        let response = try AdministratorHelper.run(
+          helper: helper,
+          requestData: requestData
         )
-        guard fileManager.createFile(
-          atPath: requestURL.path,
-          contents: requestData,
-          attributes: [.posixPermissions: 0o600]
-        ) else {
-          throw BridgeError.couldNotCreateRequest
-        }
-        defer { try? fileManager.removeItem(at: temporaryDirectory) }
-
-        let digest = SHA256.hash(data: requestData)
-          .map { String(format: "%02x", $0) }
-          .joined()
-        let process = Process()
-        let standardOutput = Pipe()
-        let standardError = Pipe()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = [
-          "-e",
-          administratorScript,
-          "--",
-          helper.path,
-          requestURL.path,
-          digest,
-        ]
-        process.standardOutput = standardOutput
-        process.standardError = standardError
-
-        try process.run()
-        process.waitUntilExit()
-        let outputData = standardOutput.fileHandleForReading.readDataToEndOfFile()
-        let errorData = standardError.fileHandleForReading.readDataToEndOfFile()
-        let errorMessage = String(data: errorData, encoding: .utf8)?
-          .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard process.terminationStatus == 0 else {
-          let wasCancelled = errorMessage?.contains("(-128)") == true
-          throw BridgeError.helperFailed(
-            code: wasCancelled ? "authorization_cancelled" : "mutation_failed",
-            message: errorMessage?.isEmpty == false
-              ? errorMessage!
-              : "The administrator operation failed."
-          )
-        }
-        guard let response = try JSONSerialization.jsonObject(with: outputData)
-          as? [String: Any]
-        else {
-          throw BridgeError.invalidHelperResponse
-        }
-
         DispatchQueue.main.async { result(response) }
-      } catch let error as BridgeError {
-        DispatchQueue.main.async {
-          result(
-            FlutterError(
-              code: error.code,
-              message: error.localizedDescription,
-              details: nil
-            )
-          )
-        }
       } catch {
         DispatchQueue.main.async {
           result(
             FlutterError(
-              code: "one_shot_helper_failed",
+              code: (error as? AdministratorHelperError)?.code ?? "one_shot_helper_failed",
               message: error.localizedDescription,
               details: nil
             )
           )
         }
       }
-    }
-  }
-
-  private static let administratorScript = """
-  on run argv
-    set helperPath to item 1 of argv
-    set requestPath to item 2 of argv
-    set requestDigest to item 3 of argv
-    set commandText to quoted form of helperPath & " --request " & quoted form of requestPath & " --sha256 " & quoted form of requestDigest
-    return do shell script commandText with administrator privileges
-  end run
-  """
-}
-
-private enum BridgeError: LocalizedError {
-  case couldNotCreateRequest
-  case invalidHelperResponse
-  case helperFailed(code: String, message: String)
-
-  var code: String {
-    switch self {
-    case .couldNotCreateRequest:
-      return "request_file_failed"
-    case .invalidHelperResponse:
-      return "invalid_helper_response"
-    case .helperFailed(let code, _):
-      return code
-    }
-  }
-
-  var errorDescription: String? {
-    switch self {
-    case .couldNotCreateRequest:
-      return "The private mutation request could not be created."
-    case .invalidHelperResponse:
-      return "The administrator helper returned invalid data."
-    case .helperFailed(_, let message):
-      return message
     }
   }
 }
