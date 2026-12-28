@@ -194,6 +194,27 @@ void main() {
     expect(candidates.single.contentPath, await library.resolveSymbolicLinks());
   });
 
+  test('ignores loose audio next to library folders', () async {
+    final root = await Directory.systemTemp.createTemp('klm-loose-audio-');
+    addTearDown(() => root.delete(recursive: true));
+    await File('${root.path}/bounce.wav').create();
+    final first = await Directory('${root.path}/First').create();
+    final second = await Directory('${root.path}/Second').create();
+    await File('${first.path}/First.nicnt').writeAsString(
+      _productHints(name: 'First', regKey: 'First', snpid: 'n05'),
+    );
+    await File('${second.path}/Second.nicnt').writeAsString(
+      _productHints(name: 'Second', regKey: 'Second', snpid: 'n06'),
+    );
+
+    final result = await scanner.scanDirectories([root.path]);
+
+    expect(
+      result.candidates.map((candidate) => candidate.contentPath).toSet(),
+      {await first.resolveSymbolicLinks(), await second.resolveSymbolicLinks()},
+    );
+  });
+
   test(
     'keeps ContentDir on the metadata folder when it already has content',
     () async {

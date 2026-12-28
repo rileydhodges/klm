@@ -233,7 +233,10 @@ class LibraryCandidateScanner {
         _isFilesystemRoot(parent.path)) {
       return metadataDirectory.resolveSymbolicLinks();
     }
-    if (await _hasLibraryContent(parent) && !await _hasMetadataFiles(parent)) {
+    // Loose audio says nothing about the parent being a library root: it may
+    // just be a folder that holds several libraries.
+    if (await _hasLibraryContent(parent, countLooseAudio: false) &&
+        !await _hasMetadataFiles(parent)) {
       return parent.resolveSymbolicLinks();
     }
     return metadataDirectory.resolveSymbolicLinks();
@@ -253,7 +256,10 @@ class LibraryCandidateScanner {
     return false;
   }
 
-  Future<bool> _hasLibraryContent(Directory directory) async {
+  Future<bool> _hasLibraryContent(
+    Directory directory, {
+    bool countLooseAudio = true,
+  }) async {
     try {
       await for (final entity in directory.list(followLinks: false)) {
         final name = _fileName(entity.path).toLowerCase();
@@ -266,7 +272,7 @@ class LibraryCandidateScanner {
             name.endsWith('.nkm') ||
             name.endsWith('.nkc') ||
             name.endsWith('.ncw') ||
-            name.endsWith('.wav')) {
+            (countLooseAudio && name.endsWith('.wav'))) {
           return true;
         }
         if (name.endsWith('.nkx') && !name.endsWith('_info.nkx')) {
