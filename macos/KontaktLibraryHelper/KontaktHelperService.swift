@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 private let maximumInstalledProductsJSONSize = 2_500_000
@@ -324,18 +325,18 @@ enum MutationTransaction {
     }
 
     var backups = [URL: BackupState]()
+    var ownerships = [URL: FileOwnership]()
     do {
       for mutation in mutations {
         try rejectSymbolicLinks(in: mutation.url)
         backups[mutation.url] = manager.fileExists(atPath: mutation.url.path)
           ? .data(try Data(contentsOf: mutation.url))
           : .missing
+        let ownership = try FileOwnership.current(for: mutation.url)
+        ownerships[mutation.url] = ownership
         if let data = mutation.data {
           try data.write(to: mutation.url, options: .atomic)
-          try manager.setAttributes(
-            [.posixPermissions: 0o644],
-            ofItemAtPath: mutation.url.path
-          )
+          try ownership.apply(to: mutation.url)
         } else if manager.fileExists(atPath: mutation.url.path) {
           try manager.removeItem(at: mutation.url)
         }
@@ -345,6 +346,7 @@ enum MutationTransaction {
         switch backup {
         case .data(let data):
           try? data.write(to: url, options: .atomic)
+          try? ownerships[url]?.apply(to: url)
         case .missing:
           try? manager.removeItem(at: url)
         }
@@ -936,6 +938,56 @@ private struct MutationPlan {
   let operation: String
   let name: String
   let mutations: [FileMutation]
+}
+
+/// Owner and permissions a record should keep. The helper runs as root, and an
+/// atomic write would otherwise leave files in the user's shared folder owned by
+/// root, where Kontakt and Native Access can no longer update them.
+private struct FileOwnership {
+  let user: uid_t
+  let group: gid_t
+  let permissions: mode_t
+
+  /// Existing files keep their values. New files follow their directory.
+  static func current(for url: URL) throws -> FileOwnership {
+    var info = stat()
+    if lstat(url.path, &info) == 0 {
+      return FileOwnership(
+        user: info.st_uid,
+        group: info.st_gid,
+        permissions: info.st_mode & 0o777
+      )
+    }
+    guard lstat(url.deletingLastPathComponent().path, &info) == 0 else {
+      // A missing directory only happens when there is nothing to remove.
+      return FileOwnership(user: geteuid(), group: getegid(), permissions: 0o644)
+    }
+    return FileOwnership(user: info.st_uid, group: info.st_gid, permissions: 0o644)
+  }
+
+  /// Works on the opened file and refuses links, so nobody who can write to the
+  /// directory can redirect the change to another file.
+  func apply(to url: URL) throws {
+    let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    guard descriptor >= 0 else { throw MutationError.unsafePath(url.path) }
+    defer { close(descriptor) }
+    var info = stat()
+    guard fstat(descriptor, &info) == 0,
+          (info.st_mode & S_IFMT) == S_IFREG,
+          info.st_nlink == 1
+    else {
+      throw MutationError.unsafePath(url.path)
+    }
+    if info.st_uid != user || info.st_gid != group {
+      // Only root may change owners; isolated tests run without it.
+      guard fchown(descriptor, user, group) == 0 || geteuid() != 0 else {
+        throw MutationError.unsafePath(url.path)
+      }
+    }
+    guard fchmod(descriptor, permissions) == 0 else {
+      throw MutationError.unsafePath(url.path)
+    }
+  }
 }
 
 private enum BackupState {

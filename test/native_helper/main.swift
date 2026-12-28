@@ -306,4 +306,25 @@ precondition(
   (try? MutationTransaction.execute(requestData: restoreData, locations: locations)) == nil
 )
 
+func permissions(_ url: URL) throws -> Int? {
+  try manager.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int
+}
+// A new record is not writable by others, and an existing one keeps its mode.
+let newRecordPermissions = try permissions(restoredJSON)
+precondition(newRecordPermissions == 0o644)
+try manager.setAttributes([.posixPermissions: 0o666], ofItemAtPath: restoredJSON.path)
+let relocateData = try JSONSerialization.data(withJSONObject: [
+  "version": 1,
+  "operation": "relocate",
+  "name": "Test Library",
+  "regKey": "TestLibrary",
+  "snpid": "T01",
+  "contentPath": sampleDirectory.path,
+])
+_ = try MutationTransaction.execute(requestData: relocateData, locations: locations)
+let relocatedText = try String(contentsOf: restoredJSON, encoding: .utf8)
+let relocatedPermissions = try permissions(restoredJSON)
+precondition(relocatedText.contains(sampleDirectory.lastPathComponent))
+precondition(relocatedPermissions == 0o666)
+
 print("Native helper preservation and batch removal smoke tests passed.")
