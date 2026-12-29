@@ -67,7 +67,9 @@ class KlmTools {
       'name': 'scan_folder',
       'description':
           'Look inside a folder for Kontakt libraries and say which are not '
-          'registered yet. Read-only: it does not add anything.',
+          'registered yet. Also lists registrations in that folder that '
+          'match none of the libraries found, such as a folder without a '
+          '.nicnt file. Read-only: it does not add anything.',
       'inputSchema': {
         'type': 'object',
         'properties': {
@@ -347,8 +349,23 @@ class KlmTools {
   Future<Map<String, Object?>> _scanFolder(
     Map<String, dynamic> arguments,
   ) async {
-    final found = await _scan(_path(arguments));
+    final path = _path(arguments);
+    final registered = (await readInventory()).libraries;
+    var candidates = const <KontaktLibraryCandidate>[];
+    KlmToolException? failure;
+    try {
+      candidates = await _candidates(path);
+    } on KlmToolException catch (error) {
+      failure = error;
+    }
+    final found = _match(candidates, registered);
+    final unmatched = [
+      for (final library in await _registeredInside(path, registered))
+        if (!candidates.any((item) => item.matches(library))) library,
+    ];
+    if (failure != null && unmatched.isEmpty) throw failure;
     return {
+      if (failure != null) 'scan_problem': failure.message,
       'found': found.length,
       'not_registered': found.where((item) => item.$2 == null).length,
       'libraries': [
@@ -361,7 +378,38 @@ class KlmTools {
             if (existing != null) ..._registeredElsewhere(candidate, existing),
           },
       ],
+      if (unmatched.isNotEmpty)
+        'other_registrations_here': [
+          for (final library in unmatched)
+            {
+              'name': library.name,
+              'path': library.contentPath,
+              'folder_exists': library.contentPathExists,
+              if (_problems(library).isNotEmpty) 'problems': _problems(library),
+            },
+        ],
     };
+  }
+
+  /// Libraries registered at [path] or below it.
+  Future<List<KontaktLibrary>> _registeredInside(
+    String? path,
+    List<KontaktLibrary> registered,
+  ) async {
+    if (path == null || !await Directory(path).exists()) return const [];
+    // Not trimmed, because a folder name can end with a space.
+    String folder(String value) =>
+        '${value.replaceFirst(RegExp(r'/+$'), '').toLowerCase()}/';
+    final roots = {
+      folder(path),
+      folder(await Directory(path).resolveSymbolicLinks()),
+    };
+    return [
+      for (final library in registered)
+        if (library.contentPath case final location?
+            when roots.any(folder(location).startsWith))
+          library,
+    ];
   }
 
   /// The libraries in a folder, each with the registration it already has.
@@ -369,12 +417,16 @@ class KlmTools {
     String? path,
   ) async {
     final candidates = await _candidates(path);
-    final registered = (await readInventory()).libraries;
-    return [
-      for (final candidate in candidates)
-        (candidate, registered.where(candidate.matches).firstOrNull),
-    ];
+    return _match(candidates, (await readInventory()).libraries);
   }
+
+  List<(KontaktLibraryCandidate, KontaktLibrary?)> _match(
+    List<KontaktLibraryCandidate> candidates,
+    List<KontaktLibrary> registered,
+  ) => [
+    for (final candidate in candidates)
+      (candidate, registered.where(candidate.matches).firstOrNull),
+  ];
 
   Future<List<KontaktLibraryCandidate>> _candidates(String? path) async {
     if (path == null || !path.startsWith('/')) {

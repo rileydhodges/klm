@@ -624,6 +624,43 @@ void main() {
     final result = await ok('scan_folder', {'path': root.path});
     expect(result['found'], 2);
     expect(result['not_registered'], 1);
+    expect(result.containsKey('other_registrations_here'), isFalse);
     expect((await raw('scan_folder', {'path': 'relative'})).$1, isTrue);
+  });
+
+  test('scan reports registrations it cannot match to a library', () async {
+    final root = await Directory.systemTemp.createTemp('klm-mcp-scan-');
+    addTearDown(() => root.delete(recursive: true));
+    final loose = await Directory('${root.path}/Loose ').create();
+    final sibling = await Directory('${root.path}/Loose 2').create();
+    expect((await raw('scan_folder', {'path': root.path})).$1, isTrue);
+
+    libraries.addAll([
+      KontaktLibrary(id: 'loose', name: 'Old Name', contentPath: loose.path),
+      KontaktLibrary(id: 'gone', name: 'Gone', contentPath: '${root.path}/x'),
+      const KontaktLibrary(id: 'far', name: 'Far', contentPath: '/elsewhere'),
+    ]);
+    // The fake inventory looks preferences up by RegKey.
+    libraries = [
+      for (final library in libraries)
+        library.copyWith(regKey: library.regKey ?? library.name),
+    ];
+    final all = await ok('scan_folder', {'path': '${root.path}/'});
+    expect(all['found'], 0);
+    expect(all['scan_problem'], isNotNull);
+    expect(
+      [for (final item in all['other_registrations_here']) item['name']],
+      ['Old Name', 'Gone'],
+    );
+    expect(
+      [
+        for (final item in all['other_registrations_here'])
+          item['folder_exists'],
+      ],
+      [true, false],
+    );
+    final one = await ok('scan_folder', {'path': loose.path});
+    expect(one['other_registrations_here'].single['name'], 'Old Name');
+    expect((await raw('scan_folder', {'path': sibling.path})).$1, isTrue);
   });
 }
