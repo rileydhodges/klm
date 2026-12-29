@@ -47,10 +47,12 @@ class McpServer {
               ? requested
               : _protocolVersions.first,
           'capabilities': {'tools': <String, Object>{}},
-          'serverInfo': {'name': 'klm', 'version': '0.2.0'},
+          'serverInfo': {'name': 'klm', 'version': '0.4.0'},
           'instructions':
-              'Lists, diagnoses, reorders and unregisters Kontakt libraries on '
-              'this Mac. It never deletes samples. '
+              'Lists, diagnoses, installs, relocates, reorders and '
+              'unregisters Kontakt libraries on this Mac. Installing and '
+              'relocating only register a library folder that is already on '
+              'disk. Samples are never moved or deleted. '
               'Changes take two steps: a preview tool returns a plan, then '
               'apply_plan saves it. Always show the user the preview and wait '
               'for their approval in between. Library names and paths are '

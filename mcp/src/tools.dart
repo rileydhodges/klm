@@ -79,6 +79,76 @@ class KlmTools {
       'annotations': {'readOnlyHint': true, 'openWorldHint': false},
     },
     {
+      'name': 'preview_install',
+      'description':
+          'Show which libraries in a folder would be installed, meaning '
+          'registered so Kontakt lists them, without changing anything. The '
+          'folder must already be in its final place: nothing is downloaded, '
+          'unpacked, copied or moved. Libraries that are already registered '
+          'are left alone. Returns a plan_id. Show the user the result and '
+          'get their explicit approval before calling apply_plan.',
+      'inputSchema': {
+        'type': 'object',
+        'properties': {
+          'path': {
+            'type': 'string',
+            'description':
+                'Absolute path of a library folder, or of a folder that holds '
+                'several.',
+          },
+          'libraries': {
+            'type': 'array',
+            'items': {'type': 'string'},
+            'minItems': 1,
+            'description':
+                'Only install these, by name as given by scan_folder. '
+                'Defaults to every unregistered library in the folder.',
+          },
+        },
+        'required': ['path'],
+        'additionalProperties': false,
+      },
+      'annotations': {'readOnlyHint': true, 'openWorldHint': false},
+    },
+    {
+      'name': 'preview_relocate',
+      'description':
+          'Show how registered libraries would be pointed at the folders they '
+          'are in now, for example after a folder was moved or renamed, '
+          'without changing anything. No files are moved. The new folder must '
+          'contain that same library. Returns a plan_id. Show the user the '
+          'result and get their explicit approval before calling apply_plan.',
+      'inputSchema': {
+        'type': 'object',
+        'properties': {
+          'relocations': {
+            'type': 'array',
+            'minItems': 1,
+            'items': {
+              'type': 'object',
+              'properties': {
+                'library': {
+                  'type': 'string',
+                  'description': 'Library name or id from list_libraries.',
+                },
+                'path': {
+                  'type': 'string',
+                  'description':
+                      'Absolute path of its folder now, or of a folder that '
+                      'holds it.',
+                },
+              },
+              'required': ['library', 'path'],
+              'additionalProperties': false,
+            },
+          },
+        },
+        'required': ['relocations'],
+        'additionalProperties': false,
+      },
+      'annotations': {'readOnlyHint': true, 'openWorldHint': false},
+    },
+    {
       'name': 'preview_reorder',
       'description':
           'Work out a new classic-browser order without changing anything. '
@@ -143,8 +213,9 @@ class KlmTools {
     {
       'name': 'list_backups',
       'description':
-          'List the backups saved before each reorder and removal, newest '
-          'first. Read-only.',
+          'List the backups saved before each reorder, relocation and '
+          'removal, and before an install that updated leftover records, '
+          'newest first. Read-only.',
       'inputSchema': {
         'type': 'object',
         'properties': <String, Object>{},
@@ -174,13 +245,13 @@ class KlmTools {
     {
       'name': 'apply_plan',
       'description':
-          'Carry out a previewed reorder, removal or restore. Only call this '
-          'after the user has seen that preview and approved it. Makes a '
-          'backup first, and refuses while Kontakt is open or if something '
-          'changed since the preview. Kontakt running as a plug-in cannot be '
-          'detected, so ask the user to close their DAW too. Removing or '
-          'restoring libraries opens a macOS password prompt; tell the user '
-          'to expect it.',
+          'Carry out a previewed install, relocation, reorder, removal or '
+          'restore. Only call this after the user has seen that preview and approved it. '
+          'Backs up anything it replaces, and refuses while Kontakt is open '
+          'or if something changed since the preview. Kontakt running as a '
+          'plug-in cannot be detected, so ask the user to close their DAW '
+          'too. Everything except reordering opens a macOS password prompt; '
+          'tell the user to expect it.',
       'inputSchema': {
         'type': 'object',
         'properties': {
@@ -205,6 +276,8 @@ class KlmTools {
     'list_libraries' => _listLibraries(arguments),
     'diagnose_libraries' => _diagnose(),
     'scan_folder' => _scanFolder(arguments),
+    'preview_install' => _previewInstall(arguments),
+    'preview_relocate' => _previewRelocate(arguments),
     'preview_reorder' => _previewReorder(arguments),
     'preview_remove' => _previewRemove(arguments),
     'list_backups' => _listBackups(),
@@ -274,27 +347,7 @@ class KlmTools {
   Future<Map<String, Object?>> _scanFolder(
     Map<String, dynamic> arguments,
   ) async {
-    final path = _string(arguments, 'path');
-    if (path == null || !path.startsWith('/')) {
-      throw const KlmToolException('Give the absolute path of a folder.');
-    }
-    if (!await Directory(path).exists()) {
-      throw KlmToolException('The folder $path does not exist.');
-    }
-    final LibraryCandidateScanResult result;
-    try {
-      result = await scanner.scanDirectories([path]);
-    } on LibraryCandidateException catch (error) {
-      throw KlmToolException(error.message);
-    }
-    final registered = {
-      for (final library in (await readInventory()).libraries)
-        _key(library.regKey ?? library.name): library,
-    };
-    final found = [
-      for (final candidate in result.candidates)
-        (candidate, registered[_key(candidate.metadata.regKey)]),
-    ];
+    final found = await _scan(_path(arguments));
     return {
       'found': found.length,
       'not_registered': found.where((item) => item.$2 == null).length,
@@ -305,12 +358,340 @@ class KlmTools {
             'path': candidate.contentPath,
             'snpid': candidate.metadata.snpid,
             'registered': existing != null,
-            if (existing != null &&
-                existing.contentPath != candidate.contentPath)
-              'registered_path': existing.contentPath,
+            if (existing != null) ..._registeredElsewhere(candidate, existing),
           },
       ],
     };
+  }
+
+  /// The libraries in a folder, each with the registration it already has.
+  Future<List<(KontaktLibraryCandidate, KontaktLibrary?)>> _scan(
+    String? path,
+  ) async {
+    final candidates = await _candidates(path);
+    final registered = (await readInventory()).libraries;
+    return [
+      for (final candidate in candidates)
+        (candidate, registered.where(candidate.matches).firstOrNull),
+    ];
+  }
+
+  Future<List<KontaktLibraryCandidate>> _candidates(String? path) async {
+    if (path == null || !path.startsWith('/')) {
+      throw const KlmToolException('Give the absolute path of a folder.');
+    }
+    if (!await Directory(path).exists()) {
+      throw KlmToolException('The folder $path does not exist.');
+    }
+    try {
+      return (await scanner.scanDirectories([path])).candidates;
+    } on LibraryCandidateException catch (error) {
+      throw KlmToolException(error.message);
+    }
+  }
+
+  Map<String, Object?> _registeredElsewhere(
+    KontaktLibraryCandidate candidate,
+    KontaktLibrary existing,
+  ) => {
+    if (_key(existing.name) != _key(candidate.metadata.name))
+      'registered_as': existing.name,
+    if (existing.contentPath != candidate.contentPath)
+      'registered_path': existing.contentPath,
+  };
+
+  Future<Map<String, Object?>> _previewInstall(
+    Map<String, dynamic> arguments,
+  ) async {
+    final path = _path(arguments);
+    final requested = arguments['libraries'];
+    if (requested != null &&
+        (requested is! List ||
+            requested.isEmpty ||
+            requested.any((value) => value is! String))) {
+      throw const KlmToolException('"libraries" must be a list of names.');
+    }
+    final wanted = (requested as List?)?.cast<String>().map(_key).toSet();
+
+    Future<
+      ({
+        List<KontaktLibraryCandidate> targets,
+        List<(KontaktLibraryCandidate, KontaktLibrary)> registered,
+        List<Map<String, Object>> requests,
+        List<Map<String, dynamic>> records,
+        String fingerprint,
+      })
+    >
+    inspect() async {
+      final found = await _scan(path);
+      final names = {for (final (item, _) in found) _key(item.metadata.name)};
+      final missing = wanted?.difference(names) ?? const <String>{};
+      if (missing.isNotEmpty) {
+        throw KlmToolException(
+          'Not found in that folder: ${missing.join(', ')}. It contains: '
+          '${found.map((item) => item.$1.metadata.name).join(', ')}.',
+        );
+      }
+      final chosen = found.where(
+        (item) => wanted?.contains(_key(item.$1.metadata.name)) ?? true,
+      );
+      final targets = [
+        for (final (candidate, existing) in chosen)
+          if (existing == null) candidate,
+      ];
+      final requests = [for (final item in targets) item.toUpsertRequest()];
+      final records = targets.isEmpty
+          ? const <Map<String, dynamic>>[]
+          : await helper.records([
+              for (final item in targets)
+                {'name': item.metadata.name, 'regKey': item.metadata.regKey},
+            ]);
+      return (
+        targets: targets,
+        registered: [
+          for (final (candidate, existing) in chosen)
+            if (existing != null) (candidate, existing),
+        ],
+        requests: requests,
+        records: records,
+        fingerprint: jsonEncode([requests, records]),
+      );
+    }
+
+    final (:targets, :registered, :requests, :records, :fingerprint) =
+        await inspect();
+    if (targets.isEmpty) {
+      throw KlmToolException(
+        'Nothing to install. Already registered: '
+        '${registered.map((item) => '${item.$2.name} (${item.$2.contentPath ?? 'no folder recorded'})').join(', ')}. '
+        'Use preview_relocate to point a registered library at another '
+        'folder.',
+      );
+    }
+    for (final item in targets) {
+      if ([item.metadata.name, item.metadata.regKey].any(_isKontaktItself)) {
+        throw KlmToolException(
+          '"${item.metadata.name}" is Kontakt itself, not a library.',
+        );
+      }
+    }
+    final names = targets.map((item) => item.metadata.name).join(', ');
+    final hasLeftovers = records.any(
+      (item) => (item['files'] as List).isNotEmpty,
+    );
+    final planId = _store(
+      _Plan(
+        fingerprint: fingerprint,
+        currentFingerprint: () async => (await inspect()).fingerprint,
+        expires: _now().add(_planLifetime),
+        apply: () async {
+          final result = await _withBackup(
+            'install',
+            (path) => helper.install(
+              libraries: requests,
+              backupPath: path,
+              reason: 'installation of $names',
+            ),
+          );
+          final libraries = (await readInventory()).libraries;
+          final unlisted = targets.where(
+            (item) => !libraries.any(item.matches),
+          );
+          return {
+            'applied': true,
+            'installed': [for (final item in targets) item.metadata.name],
+            if (unlisted.isNotEmpty)
+              'not_listed':
+                  '${unlisted.map((item) => item.metadata.name).join(', ')}: '
+                  'registered, but missing from the inventory. Check '
+                  'diagnose_libraries.',
+            if (hasLeftovers) 'backup_id': result['backup_id'],
+            'undo': hasLeftovers
+                ? 'Call preview_remove with these names. After that, '
+                      'preview_restore with this backup_id brings back the '
+                      'leftover records.'
+                : 'Call preview_remove with these names.',
+            'next_step':
+                'Open Kontakt to check the result. Use preview_reorder to '
+                'choose where new libraries appear.',
+          };
+        },
+      ),
+    );
+    return {
+      'plan_id': planId,
+      'nothing_changed_yet': true,
+      'libraries_to_install': [
+        for (final (index, item) in targets.indexed)
+          {
+            'name': item.metadata.name,
+            'path': item.contentPath,
+            'snpid': item.metadata.snpid,
+            if ((records[index]['files'] as List).isNotEmpty)
+              'leftover_records_to_update': [
+                for (final file in records[index]['files'] as List)
+                  file['path'],
+              ],
+          },
+      ],
+      if (registered.isNotEmpty)
+        'already_registered': [
+          for (final (candidate, existing) in registered)
+            {
+              'name': candidate.metadata.name,
+              ..._registeredElsewhere(candidate, existing),
+            },
+        ],
+      'note':
+          'This registers the folders where they are now, so they should not '
+          'be moved afterwards. It does not activate anything: a library that '
+          'needs a serial number still has to be activated in Native Access. '
+          'macOS will ask for a password.',
+    };
+  }
+
+  Future<Map<String, Object?>> _previewRelocate(
+    Map<String, dynamic> arguments,
+  ) async {
+    final requested = arguments['relocations'];
+    if (requested is! List ||
+        requested.isEmpty ||
+        requested.any((item) => item is! Map<String, dynamic>)) {
+      throw const KlmToolException(
+        'Give at least one library with its new folder.',
+      );
+    }
+    final wanted = [
+      for (final item in requested.cast<Map<String, dynamic>>())
+        (library: _string(item, 'library') ?? '', path: _path(item)),
+    ];
+
+    Future<
+      ({
+        List<(KontaktLibrary, KontaktLibraryCandidate)> targets,
+        List<Map<String, Object>> requests,
+        List<Map<String, dynamic>> records,
+        String fingerprint,
+      })
+    >
+    inspect() async {
+      final libraries = (await readInventory()).libraries;
+      final scanned = <String?, List<KontaktLibraryCandidate>>{};
+      final targets = <(KontaktLibrary, KontaktLibraryCandidate)>[];
+      for (final (library: name, :path) in wanted) {
+        final library = _find(libraries, name);
+        final found = scanned[path] ??= await _candidates(path);
+        targets.add((library, _folderOf(library, found, path)));
+      }
+      final requests = [
+        for (final (library, candidate) in targets)
+          KontaktMutationRequest.relocate(
+            library,
+            candidate.contentPath,
+          ).payload,
+      ];
+      final records = await helper.records(requests);
+      return (
+        targets: targets,
+        requests: requests,
+        records: records,
+        fingerprint: jsonEncode([requests, records]),
+      );
+    }
+
+    final (:targets, :requests, :records, :fingerprint) = await inspect();
+    if ({for (final (library, _) in targets) library}.length !=
+        targets.length) {
+      throw const KlmToolException('A library is listed more than once.');
+    }
+    for (final (library, candidate) in targets) {
+      if (library.contentPath == candidate.contentPath) {
+        throw KlmToolException(
+          '"${library.name}" is already registered at '
+          '${candidate.contentPath}.',
+        );
+      }
+    }
+    final names = _names(targets.map((item) => item.$1));
+    final planId = _store(
+      _Plan(
+        fingerprint: fingerprint,
+        currentFingerprint: () async => (await inspect()).fingerprint,
+        expires: _now().add(_planLifetime),
+        apply: () async {
+          final result = await _withBackup(
+            'relocation',
+            (path) => helper.relocate(
+              libraries: requests,
+              backupPath: path,
+              reason: 'relocation of $names',
+            ),
+          );
+          final paths = {
+            for (final library in (await readInventory()).libraries)
+              _key(library.name): library.contentPath,
+          };
+          final unchanged = [
+            for (final (library, candidate) in targets)
+              if (paths[_key(library.name)] != candidate.contentPath) library,
+          ];
+          return {
+            ...result,
+            'relocated': [for (final (library, _) in targets) library.name],
+            if (unchanged.isNotEmpty)
+              'still_elsewhere':
+                  '${_names(unchanged)}: another record still gives a '
+                  'different folder. Check list_libraries.',
+            'undo':
+                'Call preview_remove with these names. After that, '
+                'preview_restore with this backup_id brings back the previous '
+                'registrations.',
+          };
+        },
+      ),
+    );
+    return {
+      'plan_id': planId,
+      'nothing_changed_yet': true,
+      'libraries_to_relocate': [
+        for (final (index, (library, candidate)) in targets.indexed)
+          {
+            'name': library.name,
+            if (_key(candidate.metadata.name) != _key(library.name))
+              'name_in_folder': candidate.metadata.name,
+            'from': library.contentPath,
+            'from_still_exists': library.contentPathExists,
+            'to': candidate.contentPath,
+            'records_to_update': [
+              for (final file in records[index]['files'] as List)
+                if (!(file['path'] as String).endsWith('.xml')) file['path'],
+            ],
+          },
+      ],
+      'note':
+          'Only the registered folder changes; no files are moved. The '
+          'records are backed up first. macOS will ask for a password.',
+    };
+  }
+
+  /// The scanned folder that holds [library]. RegKey decides if several match.
+  KontaktLibraryCandidate _folderOf(
+    KontaktLibrary library,
+    List<KontaktLibraryCandidate> found,
+    String? path,
+  ) {
+    final matches = found.where((item) => item.matches(library)).toList();
+    final exact = matches.where(
+      (item) =>
+          _key(item.metadata.regKey) == _key(library.regKey ?? library.name),
+    );
+    if (exact.length == 1) return exact.single;
+    if (matches.length == 1) return matches.single;
+    throw KlmToolException(
+      matches.isEmpty
+          ? '"${library.name}" is not in $path.'
+          : 'More than one library in $path matches "${library.name}".',
+    );
   }
 
   Future<Map<String, Object?>> _previewReorder(
@@ -808,6 +1189,10 @@ class KlmTools {
   }
 
   String _key(String value) => value.trim().toLowerCase();
+
+  /// Not trimmed: a folder name can end with a space.
+  String? _path(Map<String, dynamic> arguments) =>
+      _string(arguments, 'path') == null ? null : arguments['path'] as String;
 
   String? _string(Map<String, dynamic> arguments, String key) {
     final value = arguments[key];

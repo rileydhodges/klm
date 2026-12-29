@@ -390,18 +390,7 @@ class LibraryInventoryController extends ChangeNotifier {
   bool candidateMatchesLibrary(
     KontaktLibraryCandidate candidate,
     KontaktLibrary library,
-  ) {
-    final candidateKey = candidate.metadata.regKey.trim().toLowerCase();
-    final libraryKey = (library.regKey ?? library.name).trim().toLowerCase();
-    final candidateSnpid = candidate.metadata.snpid.trim().toLowerCase();
-    final librarySnpid = library.snpid?.trim().toLowerCase();
-    return candidateKey == libraryKey ||
-        (librarySnpid != null &&
-            librarySnpid.isNotEmpty &&
-            candidateSnpid == librarySnpid) ||
-        candidate.metadata.name.trim().toLowerCase() ==
-            library.name.trim().toLowerCase();
-  }
+  ) => candidate.matches(library);
 
   List<KontaktLibraryCandidate> candidatesNotRegistered(
     Iterable<KontaktLibraryCandidate> candidates,

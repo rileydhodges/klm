@@ -59,7 +59,7 @@ func withBackup(
   }
 }
 
-// MARK: - Removing and restoring libraries
+// MARK: - Installing, relocating, removing and restoring libraries
 
 struct LibraryRecords {
   let name: String
@@ -116,7 +116,11 @@ struct Libraries {
     }
   }
 
-  func remove(_ libraries: [LibraryRecords], request: [String: Any]) throws {
+  /// Saves every record and user preference of the libraries for `restore`.
+  private func backUp(
+    _ libraries: [LibraryRecords],
+    request: [String: Any]
+  ) throws -> (url: URL, recordCounts: [Int]) {
     guard let path = request["backupPath"] as? String else {
       throw ClassicOrderStoreError(code: "invalid_request", message: "A backup path is required.")
     }
@@ -153,7 +157,37 @@ struct Libraries {
     let url = URL(fileURLWithPath: path)
     try JSONSerialization.data(withJSONObject: backup, options: [.prettyPrinted, .sortedKeys])
       .write(to: url, options: .withoutOverwriting)
+    return (url, saved.map { ($0["records"] as? [String: String])?.count ?? 0 })
+  }
 
+  /// Runs `upsert` or `relocate` for each library. Both keep unrelated values
+  /// of existing records, which are backed up first.
+  func register(_ request: [String: Any], operation: String) throws {
+    let libraries = try parse(request)
+    let operations = (request["libraries"] as? [[String: Any]] ?? []).map {
+      $0.merging(["version": 1, "operation": operation]) { $1 }
+    }
+    let existing = try libraries.filter { !(try $0.existing()).isEmpty }
+    guard !existing.isEmpty else {
+      try mutate(operations)
+      return
+    }
+    let before = try describe(existing)
+    let backup = try backUp(existing, request: request)
+    do {
+      try mutate(operations)
+    } catch {
+      // Keep the backup unless every record is confirmed to be untouched.
+      if let current = try? describe(existing),
+         NSArray(array: current).isEqual(to: before) {
+        try? FileManager.default.removeItem(at: backup.url)
+      }
+      throw error
+    }
+  }
+
+  func remove(_ libraries: [LibraryRecords], request: [String: Any]) throws {
+    let backup = try backUp(libraries, request: request)
     do {
       try mutate(libraries.map {
         ["version": 1, "operation": "remove", "name": $0.name, "regKey": $0.regKey]
@@ -162,9 +196,8 @@ struct Libraries {
       // The helper undoes its own partial work. Keep the backup unless every
       // record is confirmed to still be there.
       let current = try? describe(libraries)
-      let expected = saved.map { ($0["records"] as? [String: String])?.count ?? 0 }
-      if current?.map({ ($0["files"] as? [Any])?.count ?? 0 }) == expected {
-        try? FileManager.default.removeItem(at: url)
+      if current?.map({ ($0["files"] as? [Any])?.count ?? 0 }) == backup.recordCounts {
+        try? FileManager.default.removeItem(at: backup.url)
       }
       throw error
     }
@@ -284,6 +317,12 @@ do {
     }
   case ["records"]:
     respond(["libraries": try libraries.describe(libraries.parse(request))])
+  case ["install"]:
+    try ClassicOrderStore.requireKontaktClosed()
+    try libraries.register(request, operation: "upsert")
+  case ["relocate"]:
+    try ClassicOrderStore.requireKontaktClosed()
+    try libraries.register(request, operation: "relocate")
   case ["remove"]:
     let targets = try libraries.parse(request)
     try ClassicOrderStore.requireKontaktClosed()

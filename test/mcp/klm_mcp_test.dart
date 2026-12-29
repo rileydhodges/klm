@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kontakt_library_manager/core/models/kontakt_library.dart';
 import 'package:kontakt_library_manager/platform/kontakt_platform.dart';
+import 'package:kontakt_library_manager/platform/macos/macos_inventory_reader.dart';
 
 import '../../mcp/src/native_helper.dart';
 import '../../mcp/src/server.dart';
@@ -21,6 +22,7 @@ void main() {
   late List<KontaktLibrary> libraries;
   late DateTime now;
   late McpServer server;
+  late Future<InventorySnapshot> Function()? inventory;
 
   setUpAll(() async {
     build = await Directory.systemTemp.createTemp('klm-mcp-build-');
@@ -55,6 +57,7 @@ void main() {
       )).resolveSymbolicLinks(),
     );
     now = DateTime(2026);
+    inventory = null;
     libraries = [
       const KontaktLibrary(id: 'cello', name: 'Cello', regKey: 'Cello'),
       const KontaktLibrary(
@@ -78,19 +81,21 @@ void main() {
     ];
     server = McpServer(
       KlmTools(
-        readInventory: () async => InventorySnapshot(
-          // Pick up what the helper wrote, as the real reader does.
-          libraries: [
-            for (final library in libraries)
-              library.copyWith(
-                userListIndex: int.tryParse(
-                  await read(library.regKey!, 'UserListIndex') ?? '',
-                ),
-              ),
-          ],
-          diagnostics: const [],
-          scannedAt: now,
-        ),
+        readInventory: () async =>
+            await inventory?.call() ??
+            InventorySnapshot(
+              // Pick up what the helper wrote, as the real reader does.
+              libraries: [
+                for (final library in libraries)
+                  library.copyWith(
+                    userListIndex: int.tryParse(
+                      await read(library.regKey!, 'UserListIndex') ?? '',
+                    ),
+                  ),
+              ],
+              diagnostics: const [],
+              scannedAt: now,
+            ),
         helper: NativeHelper(
           '${build.path}/klm-helper',
           arguments: ['--domain-prefix', prefix, '--test-root', records.path],
@@ -171,7 +176,7 @@ void main() {
       'protocolVersion': '2025-03-26',
     });
     expect(initialized['result']['protocolVersion'], '2025-03-26');
-    expect((await request('tools/list'))['result']['tools'], hasLength(8));
+    expect((await request('tools/list'))['result']['tools'], hasLength(10));
     expect((await request('nope'))['error']['code'], -32601);
     expect((await server.handle('{bad'))?['error'], isNotNull);
     expect(
@@ -385,6 +390,224 @@ void main() {
       isTrue,
     );
     expect(await read('Cello', 'UserListIndex'), isNull);
+  });
+
+  group('installing', () {
+    late Directory content;
+
+    Future<void> addFolder(String name, String snpid) async {
+      final folder = await Directory('${content.path}/$name').create();
+      await Directory('${folder.path}/Samples').create();
+      await File('${folder.path}/$name.nicnt').writeAsString(
+        '<ProductHints><Product><Name>$name</Name><RegKey>$name</RegKey>'
+        '<SNPID>$snpid</SNPID><Type>Content</Type>'
+        '<PoweredBy>Kontakt</PoweredBy></Product></ProductHints>',
+      );
+    }
+
+    File record(String path) => File('${records.path}/$path');
+
+    setUp(() async {
+      content = await Directory('${records.path}/content').create();
+      await addFolder('Violin', 'V01');
+      await addFolder('Viola', 'V02');
+      // Read back what the helper really wrote.
+      inventory = MacOSInventoryReader(
+        serviceCenterPath: '${records.path}/service',
+        preferencesPath: '${records.path}/preferences',
+        userPreferencesPath: '${records.path}/user',
+        installedProductsPath: '${records.path}/installed',
+        volumesPath: '${records.path}/volumes',
+      ).scanLibraries;
+    });
+
+    test('registers only the approved libraries and can be undone', () async {
+      final plan = await ok('preview_install', {
+        'path': content.path,
+        'libraries': ['violin'],
+      });
+      expect(plan['libraries_to_install'], [
+        {'name': 'Violin', 'path': '${content.path}/Violin', 'snpid': 'V01'},
+      ]);
+      expect(record('installed/Violin.json').existsSync(), isFalse);
+
+      final applied = await ok('apply_plan', {'plan_id': plan['plan_id']});
+      expect(applied['installed'], ['Violin']);
+      expect(applied.containsKey('not_listed'), isFalse);
+      expect(applied.containsKey('backup_id'), isFalse);
+      expect((await ok('list_backups'))['backups'], isEmpty);
+      expect(await names(), ['Violin']);
+      expect((await ok('diagnose_libraries'))['with_problems'], 0);
+      for (final path in [
+        'service/Violin.xml',
+        'preferences/com.native-instruments.Violin.plist',
+        'installed/Violin.json',
+      ]) {
+        expect(record(path).existsSync(), isTrue, reason: path);
+      }
+
+      // The rest of the folder can follow; the registered one is left alone.
+      final rest = await ok('preview_install', {'path': content.path});
+      expect(rest['libraries_to_install'].single['name'], 'Viola');
+      expect(rest['already_registered'], [
+        {'name': 'Violin'},
+      ]);
+      final (refused, message) = await raw('preview_install', {
+        'path': '${content.path}/Violin',
+      });
+      expect(refused, isTrue);
+      expect(message, contains('Already registered: Violin'));
+
+      final undo = await ok('preview_remove', {
+        'libraries': applied['installed'],
+      });
+      await ok('apply_plan', {'plan_id': undo['plan_id']});
+      expect(await names(), isEmpty);
+      expect(File('${content.path}/Violin/Violin.nicnt').existsSync(), isTrue);
+    });
+
+    test('backs up leftover records before updating them', () async {
+      final leftover = record('installed/Violin.json');
+      await leftover.parent.create(recursive: true);
+      const original = '{"ContentDir":"/gone","Keep":true}';
+      await leftover.writeAsString(original);
+
+      final plan = await ok('preview_install', {
+        'path': '${content.path}/Violin',
+      });
+      expect(
+        plan['libraries_to_install'].single['leftover_records_to_update'],
+        [leftover.path],
+      );
+      final applied = await ok('apply_plan', {'plan_id': plan['plan_id']});
+      expect(jsonDecode(await leftover.readAsString()), {
+        'ContentDir': '${content.path}/Violin',
+        'Keep': true,
+      });
+
+      final undo = await ok('preview_remove', {
+        'libraries': ['Violin'],
+      });
+      await ok('apply_plan', {'plan_id': undo['plan_id']});
+      final restore = await ok('preview_restore', {
+        'backup_id': applied['backup_id'],
+      });
+      await ok('apply_plan', {'plan_id': restore['plan_id']});
+      expect(await leftover.readAsString(), original);
+      expect(record('service/Violin.xml').existsSync(), isFalse);
+    });
+
+    test('relocates a renamed library and can be undone', () async {
+      final install = await ok('preview_install', {'path': content.path});
+      await ok('apply_plan', {'plan_id': install['plan_id']});
+      final old = '${content.path}/Violin';
+      // A folder name can end with a space.
+      final moved = '${content.path}/Renamed ';
+      await Directory(old).rename(moved);
+      expect((await ok('diagnose_libraries'))['with_problems'], 1);
+      final files = [
+        record('service/Violin.xml'),
+        record('preferences/com.native-instruments.Violin.plist'),
+        record('installed/Violin.json'),
+      ];
+      final originals = [for (final file in files) await file.readAsBytes()];
+
+      Future<Map<String, dynamic>> preview() => ok('preview_relocate', {
+        // A parent folder works too.
+        'relocations': [
+          {'library': 'violin', 'path': content.path},
+        ],
+      });
+      final plan = await preview();
+      final entry = plan['libraries_to_relocate'].single;
+      expect(entry['from'], old);
+      expect(entry['from_still_exists'], isFalse);
+      expect(entry['to'], moved);
+      expect(entry['records_to_update'], hasLength(2));
+      expect(await files.last.readAsBytes(), originals.last);
+
+      final applied = await ok('apply_plan', {'plan_id': plan['plan_id']});
+      expect(applied['relocated'], ['Violin']);
+      expect(applied.containsKey('still_elsewhere'), isFalse);
+      expect((await ok('diagnose_libraries'))['with_problems'], 0);
+      expect(await files.first.readAsBytes(), originals.first);
+
+      for (final relocations in <Object?>[
+        null,
+        <Object>[],
+        [
+          {'library': 'Violin', 'path': moved},
+        ],
+        [
+          {'library': 'Violin', 'path': '${content.path}/Viola'},
+        ],
+        [
+          {'library': 'Tuba', 'path': moved},
+        ],
+        [
+          {'library': 'Violin'},
+        ],
+      ]) {
+        final (refused, _) = await raw('preview_relocate', {
+          'relocations': relocations,
+        });
+        expect(refused, isTrue, reason: '$relocations');
+      }
+
+      final undo = await ok('preview_remove', {
+        'libraries': ['Violin'],
+      });
+      await ok('apply_plan', {'plan_id': undo['plan_id']});
+      final restore = await ok('preview_restore', {
+        'backup_id': applied['backup_id'],
+      });
+      await ok('apply_plan', {'plan_id': restore['plan_id']});
+      expect([for (final file in files) await file.readAsBytes()], originals);
+
+      final stale = await preview();
+      await Directory(moved).rename(old);
+      expect(
+        (await raw('apply_plan', {'plan_id': stale['plan_id']})).$1,
+        isTrue,
+      );
+    });
+
+    test('refuses damaged records, stale previews and bad input', () async {
+      final leftover = record('installed/Violin.json');
+      await leftover.parent.create(recursive: true);
+      await leftover.writeAsString('damaged');
+      final damaged = await ok('preview_install', {'path': content.path});
+      final (failed, reason) = await raw('apply_plan', {
+        'plan_id': damaged['plan_id'],
+      });
+      expect(failed, isTrue);
+      expect(reason, contains('damaged'));
+      expect(await leftover.readAsString(), 'damaged');
+      expect(record('service/Viola.xml').existsSync(), isFalse);
+      await leftover.delete();
+
+      final stale = await ok('preview_install', {'path': content.path});
+      await addFolder('Harp', 'H01');
+      final (refused, message) = await raw('apply_plan', {
+        'plan_id': stale['plan_id'],
+      });
+      expect(refused, isTrue);
+      expect(message, contains('changed since the preview'));
+      expect(record('service/Violin.xml').existsSync(), isFalse);
+
+      for (final arguments in <Map<String, Object?>>[
+        {},
+        {'path': 'relative'},
+        {'path': '${content.path}/missing'},
+        {'path': content.path, 'libraries': <String>[]},
+        {
+          'path': content.path,
+          'libraries': ['Tuba'],
+        },
+      ]) {
+        expect((await raw('preview_install', arguments)).$1, isTrue);
+      }
+    });
   });
 
   test('scans a folder and marks registered libraries', () async {

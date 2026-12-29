@@ -23,6 +23,17 @@ class KontaktLibraryCandidate {
   final ProductMetadata metadata;
   final String productHintsXml;
 
+  /// Whether [library] is this product: same RegKey, SNPID or name.
+  bool matches(KontaktLibrary library) {
+    final snpid = _normalize(library.snpid ?? '');
+    return _normalize(metadata.regKey) ==
+            _normalize(library.regKey ?? library.name) ||
+        (snpid.isNotEmpty && _normalize(metadata.snpid) == snpid) ||
+        _normalize(metadata.name) == _normalize(library.name);
+  }
+
+  static String _normalize(String value) => value.trim().toLowerCase();
+
   Map<String, Object> toUpsertRequest() => {
     'version': 1,
     'operation': KontaktMutationType.upsert.name,

@@ -56,6 +56,30 @@ class NativeHelper {
       ((await _run('records', {'libraries': libraries}))['libraries'] as List)
           .cast<Map<String, dynamic>>();
 
+  /// Registers new libraries. Leftover records are backed up before they are
+  /// updated. macOS asks for a password.
+  Future<void> install({
+    required List<Map<String, Object>> libraries,
+    required String backupPath,
+    required String reason,
+  }) => _run('install', {
+    'libraries': libraries,
+    'backupPath': backupPath,
+    'reason': reason,
+  });
+
+  /// Points registered libraries at other folders, after backing up their
+  /// records. macOS asks for a password.
+  Future<void> relocate({
+    required List<Map<String, Object>> libraries,
+    required String backupPath,
+    required String reason,
+  }) => _run('relocate', {
+    'libraries': libraries,
+    'backupPath': backupPath,
+    'reason': reason,
+  });
+
   /// Backs up and deletes registrations. macOS asks for a password.
   Future<void> remove({
     required List<Map<String, Object>> libraries,
