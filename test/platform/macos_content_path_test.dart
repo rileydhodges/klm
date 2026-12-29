@@ -29,6 +29,11 @@ void main() {
     );
   });
 
+  test('keeps a space at the end of a folder name', () {
+    expect(posixContentPath('/Volumes/SSD/Piano '), '/Volumes/SSD/Piano ');
+    expect(posixContentPath('SSD:Piano :'), '/Volumes/SSD/Piano ');
+  });
+
   test('returns null for empty values', () {
     expect(posixContentPath(null), isNull);
     expect(posixContentPath('   '), isNull);

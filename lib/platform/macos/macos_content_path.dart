@@ -2,8 +2,9 @@
 ///
 /// Official installers still write classic Mac HFS paths such as
 /// `Macintosh HD:Users:Shared:Library:` alongside POSIX JSON records.
+/// Trailing spaces are kept, because a folder name can end with one.
 String? posixContentPath(String? raw) {
-  final path = raw?.trim();
+  final path = raw?.trimLeft();
   if (path == null || path.isEmpty) return null;
   if (path.startsWith('/') && !path.contains(':')) {
     return _stripTrailingSeparators(path, '/');

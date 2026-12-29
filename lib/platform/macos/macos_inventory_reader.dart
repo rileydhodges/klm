@@ -168,7 +168,7 @@ class MacOSInventoryReader {
         var snpid = _stringValue(object, const ['SNPID', 'snpid']);
         final contentPath = await _withVolumesPrefix(
           posixContentPath(
-            _stringValue(object, const [
+            _rawStringValue(object, const [
               'ContentDir',
               'contentDir',
               'content_path',
@@ -235,7 +235,7 @@ class MacOSInventoryReader {
         if (name == null) continue;
         final regKey = _stringValue(object, const ['RegKey', 'regKey']) ?? name;
         final contentPath = posixContentPath(
-          _stringValue(object, const ['ContentDir', 'contentDir']),
+          _rawStringValue(object, const ['ContentDir', 'contentDir']),
         );
         final visibility = _intValue(object, const [
           'Visibility',
@@ -367,10 +367,13 @@ class MacOSInventoryReader {
     return await Directory(mounted).exists() ? mounted : path;
   }
 
-  String? _stringValue(Map<String, dynamic> object, List<String> keys) {
+  String? _stringValue(Map<String, dynamic> object, List<String> keys) =>
+      _rawStringValue(object, keys)?.trim();
+
+  String? _rawStringValue(Map<String, dynamic> object, List<String> keys) {
     for (final key in keys) {
       final value = object[key];
-      if (value is String && value.trim().isNotEmpty) return value.trim();
+      if (value is String && value.trim().isNotEmpty) return value;
     }
     return null;
   }

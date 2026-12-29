@@ -42,7 +42,7 @@ class LibraryValidator {
         };
     final paths = <String, String>{};
     for (final library in libraries) {
-      final path = library.contentPath?.trim();
+      final path = library.contentPath;
       if (path?.isNotEmpty == true) {
         paths.putIfAbsent(path!.toLowerCase(), () => path);
       }

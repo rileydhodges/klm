@@ -331,7 +331,7 @@ class WindowsKontaktPlatform implements KontaktPlatform {
           name: name,
           regKey: regKey,
           snpid: snpid,
-          contentPath: contentPath,
+          contentPath: contentPath?.trim(),
           source: RegistrationSource.installedProducts,
         );
       } on FileSystemException catch (error) {
@@ -543,7 +543,7 @@ class WindowsKontaktPlatform implements KontaktPlatform {
         name: name,
         regKey: regKey,
         snpid: snpid,
-        contentPath: contentPath,
+        contentPath: contentPath?.trim(),
         visibility: _intValue(record['visibility']),
         userListIndex: _intValue(record['userListIndex']),
         preferContentPath: true,

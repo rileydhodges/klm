@@ -56,7 +56,8 @@ class InventoryAssembler {
 
     match ??= _MutableLibrary(name: cleanName)..regKey = cleanRegKey;
     if (!_items.contains(match)) _items.add(match);
-    final cleanContentPath = _clean(contentPath);
+    // Kept as is: a folder name can end with a space.
+    final cleanContentPath = _clean(contentPath) == null ? null : contentPath;
     final cleanSnpid = _clean(snpid);
     final cleanMinimumKontaktVersion = _clean(minimumKontaktVersion);
     if (preferValues) {
